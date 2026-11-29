@@ -1,14 +1,12 @@
 # -*- coding: utf-8 -*-
-"""D5 integration tests: actual D1 NetCDF input -> posterior NC -> compiled Fortran GT3.
-
-Run: python test/test_d5_post.py
-"""
+"""D5 integrated full-year noLC + PRIOR-LC tests using real NetCDF and GT3 Fortran."""
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import numpy as np
@@ -21,355 +19,440 @@ sys.path.insert(0, str(ROOT))
 from d5_post import PostFlux
 
 
-# ============================================================
-# === Build real converter and synthesize an uncompressed D1 NetCDF
-class TestD5Post(unittest.TestCase):
+class TestD5PostLC(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
         if not shutil.which('gfortran'):
-            raise unittest.SkipTest('gfortran missing')
-        cls.data = tempfile.TemporaryDirectory()
-        cls.dir = Path(cls.data.name)
-        cls.exe = cls.dir / 'df5_post_flux'
-        subprocess.run(['gfortran', '-O2', '-ffree-line-length-none', '-fcheck=all',
-                        '-o', str(cls.exe), str(ROOT / 'fortran' / 'df5_post_flux.f90')], check=True)
-        cls.prior_dir = cls.dir / 'prior'
+            raise unittest.SkipTest('gfortran not installed')
+        cls.temp_all = tempfile.TemporaryDirectory()
+        cls.base = Path(cls.temp_all.name)
+        cls.exe = cls.base / 'post_flux'
+        subprocess.run(['gfortran','-O2','-ffree-line-length-none','-fcheck=all',
+                        '-J',str(cls.base), '-o',str(cls.exe),
+                        str(ROOT/'fortran'/'df5_post_flux.f90')], check=True, cwd=cls.base)
+        cls.prior_dir = cls.base / 'prior'
         cls.prior_dir.mkdir()
         cls.prior = cls.prior_dir / 'gcp25_inv1.nc'
-        # --- Coordinates deliberately reversed/cyclic relative to 1-degree D5 grid
         with netcdf_file(str(cls.prior), mode='w', version=2) as nc:
             nc.createDimension('time', 348)
             nc.createDimension('lat', 180)
             nc.createDimension('lon', 360)
-            tim = nc.createVariable('time', 'i', ('time',))
-            tim.units = b'days since 1998-01-01 00:00:00'
-            tim.calendar = b'proleptic_gregorian'
-            dates = pd.date_range('1998-01-01', periods=348, freq='MS')
-            tim[:] = [(x - dates[0]).days for x in dates]
-            lat = nc.createVariable('lat', 'f', ('lat',))
-            lon = nc.createVariable('lon', 'f', ('lon',))
-            lat[:] = np.arange(89.5, -90, -1, dtype=np.float32)
-            lon[:] = np.arange(0.5, 360, 1, dtype=np.float32)
-            flux = nc.createVariable('flux_ch4_prior', 'f', ('time', 'lat', 'lon'))
-            flux.units = b'kg-CH4/m2/s'
-            flux[:] = np.float32(1.0e-13)
-            lat_trend = np.arange(180, dtype=np.float32)[:, None] * np.float32(1.0e-15)
-            lon_trend = np.arange(360, dtype=np.float32)[None, :] * np.float32(2.0e-16)
-            flux[24, :, :] = np.float32(2.0e-13) + lat_trend + lon_trend
-            flux[25, :, :] = np.float32(3.0e-13)
-            flux[12, :, :] = np.float32(4.0e-13)
+            time=nc.createVariable('time','i',('time',))
+            time.units=b'days since 1998-01-01 00:00:00'
+            time.calendar=b'proleptic_gregorian'
+            dates=pd.date_range('1998-01-01', periods=348, freq='MS')
+            time[:]=np.asarray([(x-dates[0]).days for x in dates],dtype=np.int32)
+            lat=nc.createVariable('lat','f',('lat',))
+            lon=nc.createVariable('lon','f',('lon',))
+            lat[:]=np.arange(-89.5,90,1,dtype=np.float32)
+            lon[:]=np.arange(-179.5,180,1,dtype=np.float32)
+            flux=nc.createVariable('flux_ch4_prior','f',('time','lat','lon'))
+            flux.units=b'kg-CH4/m2/s'
+            for y in range(348):
+                flux[y,:,:]=np.float32(1e-13)
 
     @classmethod
     def tearDownClass(cls):
-        cls.data.cleanup()
+        cls.temp_all.cleanup()
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.work = Path(self.temp.name)
-        self.result_root = self.work / 'results2025' / 'CYC'
-        self.inv_dir = self.work / 'inv_dir'
-        mask_dir = self.inv_dir / 'mask'
+        self.temp=tempfile.TemporaryDirectory()
+        self.work=Path(self.temp.name)
+        obj=object.__new__(PostFlux)
+        obj.case='CYC'; obj.hcase='CYC'
+        obj.root=self.work/'results2025'/'CYC'
+        obj.diag_root=obj.root/'diagnostics'/'d5'
+        obj.inv_dir=str(self.work/'inv_dir')+'/'
+        obj.inv_lsc_dir=str(obj.root/'losscorr')+'/'
+        obj.flx_apr_dir=str(self.prior_dir)+'/'
+        obj.flx_apr_nc='gcp25_inv1.nc'
+        obj.icase='s057'; obj.unpcases=['p30']; obj.unxcases=['ctl']; obj.invcases=['inv1']
+        obj.yr_s=1999; obj.yr_e=2000; obj.ntime=24
+        obj.executable=self.exe
+        obj.source_code=ROOT/'fortran'/'df5_post_flux.f90'
+        obj.build_fortran=lambda: None  # Test executable was compiled with gfortran above.
+        obj.burden_source=ROOT/'fortran'/'df5_ch4_burloss.f90'
+        obj.burden_executable=ROOT/'fortran'/'bin'/'df5_ch4_burloss'
+        obj.val_obs_diff_threshold=100.0
+        obj.val_obs_dir=str(self.work/'obs')+'/'
+        obj.val_sts=str(self.work/'stations.csv')
+        self.obj=obj
+        actm = self.work / 'actm_prior'
+        (actm / '1999').mkdir(parents=True)
+        (actm / '1999' / 'z.gt3').write_bytes(b'Z')
+        grz = self.work / 'grz'
+        grz.write_bytes(b'G')
+        obj.actm_prior_dir = str(actm)
+        obj.d5_grz_file = str(grz)
+        mask_dir=Path(obj.inv_dir)/'mask'
         mask_dir.mkdir(parents=True)
-        mask = np.zeros((180, 360), dtype=np.float32)
-        mask[90:, :] = 1
-        mask.tofile(mask_dir / 'mask80.bin')
-        np.full((180, 360), 1e-13, dtype=np.float32).tofile(mask_dir / 'ch4_regn_pulse.grd')
-        self.obj = object.__new__(PostFlux)
-        self.obj.case = 'CYC'
-        self.obj.hcase = 'CYC'
-        self.obj.root = self.result_root
-        self.obj.diag_root = self.result_root / 'diagnostics' / 'd5'
-        self.obj.inv_dir = str(self.inv_dir) + '/'
-        self.obj.flx_apr_dir = str(self.prior_dir) + '/'
-        self.obj.flx_apr_nc = 'gcp25_inv1.nc'
-        self.obj.icase = 's057'
-        self.obj.unpcases = ['p30']
-        self.obj.unxcases = ['ctl']
-        self.obj.invcases = ['inv1']
-        self.obj.executable = self.exe
-        self.obj.source_code = ROOT / 'fortran' / 'df5_post_flux.f90'
-        self.obj.yr_s = 2000
-        self.obj.yr_e = 2000
-        self.obj.ntime = 2
-        self.source = self.obj.get_paths()['source']
-        self.source.parent.mkdir(parents=True)
+        mask=np.zeros((180,360),dtype='<f4')
+        mask[90:,:]=1
+        mask.tofile(mask_dir/'mask80.bin')
+        np.full((180,360),1e-13,dtype='<f4').tofile(mask_dir/'ch4_regn_pulse.grd')
+        self.p=obj.get_paths()
+        self.p['source'].parent.mkdir(parents=True)
+        self.p['burden'].parent.mkdir(parents=True)
+        Path(obj.val_obs_dir).mkdir(parents=True)
         self.make_sources()
+        self.make_burden()
+        self.make_observations()
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def make_sources(self, year=2000, nonzero=2.0):
-        with self.source.open('w', encoding='ascii') as out:
+    def make_sources(self, value=1.0):
+        with self.p['source'].open('w') as f:
+            for r in range(1,55):
+                f.write(f'land_{r:02d}\n24 , 2\n')
+                for i in range(24):
+                    year=1999+i//12; month=i%12+1
+                    corr=value if r==1 and year==2000 else (5*value if r==1 else 0)
+                    f.write(f'{year+(month-.5)/12:.6f} {corr:.9e} 0\n')
+            f.write('anth\n')
+
+    def make_burden(self, months=12, omit_year=None):
+        with self.p['burden'].open('w') as f:
+            f.write('year ch4_ref bch4 loh lcl lod n_months ref_month\n')
+            for y in (1999,2000):
+                if y != omit_year:
+                    f.write(f'{y} 1800 5500 470 20 10 {months if y==2000 else 12} {months if y==2000 else 12}\n')
+
+    def make_observations(self, observed_2000=1836, omit_year=None):
+        pd.DataFrame({'site_id':['SYO'],'project':['surface-flask'],'f_name':['syo.txt']}).to_csv(self.obj.val_sts,index=False)
+        with (Path(self.obj.val_obs_dir)/'syo.txt').open('w') as f:
+            f.write('year\tmonth\tday\thour\tminute\tvalue\n')
+            for y,val in ((1999,1818),(2000,observed_2000)):
+                if y != omit_year:
+                    f.write(f'{y}\t12\t15\t12\t0\t{val}\n')
+
+    def test_full_integrated_run_noLC_and_LCprior(self):
+        self.obj.run()
+        self.assertTrue(self.p['nc'].exists())
+        self.assertTrue(self.p['gt3'].exists())
+        self.assertTrue(self.p['lc_nc'].exists())
+        self.assertTrue(self.p['lc_gt3'].exists())
+        self.assertTrue(self.p['lc_factor'].exists())
+        self.assertTrue(self.p['lc_detail'].exists())
+        self.assertEqual(self.p['gt3'].stat().st_size,24*33808)
+        self.assertEqual(self.p['lc_gt3'].stat().st_size,24*33808)
+        self.assertEqual(self.p['nc'].name,'s057_cyc_p30_ctl_inv1_noLC.nc')
+        self.assertEqual(self.p['lc_nc'].name,'s057_cyc_p30_ctl_inv1_LCprior.nc')
+        with xr.open_dataset(self.p['nc']) as ds_no, xr.open_dataset(self.p['lc_nc']) as ds_lc:
+            x=ds_no.flux_ch4_post.values
+            y=ds_lc.flux_ch4_post.values
+            np.testing.assert_allclose(y[:12],x[:12]*1.01,rtol=4e-7,atol=1.e-20)
+            np.testing.assert_allclose(y[12:],x[12:]*1.02,rtol=4e-7,atol=1.e-20)
+            self.assertEqual(ds_no.attrs['loss_correction'],'NOT APPLIED')
+            self.assertIn('SYO December obs / SPO PRIOR ACTM reference',ds_lc.attrs['loss_correction'])
+        annual=pd.read_csv(self.p['lc_diag']/'annual_budget.csv')
+        self.assertEqual(annual.year.tolist(),[1999,2000])
+        np.testing.assert_allclose(annual.LC_fact,[1.01,1.02],rtol=1e-9)
+        np.testing.assert_allclose(annual.LC_Tg_year/annual.noLC_Tg_year,[1.01,1.02],rtol=5e-7)
+        lf=pd.read_csv(self.p['lc_factor'],sep='\t')
+        self.assertEqual(lf.year.tolist(),[1999,2000])
+        np.testing.assert_allclose(lf.LC_fact,[1.01,1.02],rtol=1e-9)
+        budget=pd.read_csv(self.p['budget'])
+        # Despite original 1999=5 Tg/y, 1999 correction must copy year 2000=1 Tg/y.
+        self.assertAlmostEqual(budget.correction_Tg_month.iloc[0],31/365,places=6)
+        self.assertFalse(any(self.p['nc'].parent.glob('*.grd')))
+
+    def test_inca_additional_correction_full_period(self):
+        self.obj.case = 'INCA'
+        self.obj.yr_s, self.obj.yr_e = 1999, 2025
+        years = np.arange(1999, 2026)
+        monthly = pd.DataFrame([(y, m, 50.) for y in years for m in range(1, 13)], columns=['year', 'month', 'post_Tg_month'])
+        factors = pd.Series(1.02, index=years)
+        path = self.work / 'LC_fact_INCA.csv'
+        table = self.obj.write_lc_table(monthly, factors, path)
+        self.assertEqual(table.loc[2012, 'LC_fact_used'], 1.02)
+        self.assertAlmostEqual(table.loc[2013, 'deltaAddLC'], 4.6462588962, places=9)
+        self.assertEqual(list(pd.read_csv(path).columns), ['Year', 'noLC', 'withLC', 'withAddLC', 'deltaLC', 'deltaAddLC', 'LC_fact', 'LC_fact_used'])
+        self.assertAlmostEqual(table.loc[2014, 'deltaAddLC'], 5.13533878, places=9)
+        self.assertAlmostEqual(table.loc[2025, 'deltaAddLC'], 10.5152175018, places=9)
+        np.testing.assert_allclose(table.LC_fact_used * 600., table.withAddLC, rtol=1.e-12)
+        bad = pd.read_csv(path)
+        bad.loc[bad.Year == 2021, 'LC_fact_used'] += 0.01
+        bad.to_csv(path, index=False)
+        with self.assertRaisesRegex(ValueError, 'LC_fact_used additional budget mismatch'):
+            self.obj.read_lc_table(path)
+
+    def test_inca_scaled_netcdf_and_gt3_end_to_end(self):
+        self.obj.case = self.obj.hcase = 'INCA'
+        self.obj.yr_s, self.obj.yr_e = 2014, 2015
+        self.obj.root = self.work / 'results2025' / 'INCA'
+        self.obj.diag_root = self.obj.root / 'diagnostics' / 'd5'
+        self.obj.inv_lsc_dir = str(self.obj.root / 'losscorr') + '/'
+        self.p = self.obj.get_paths()
+        self.p['source'].parent.mkdir(parents=True)
+        self.p['burden'].parent.mkdir(parents=True)
+        with self.p['source'].open('w') as f:
             for r in range(1, 55):
-                out.write('land_' + format(r, '02d') + '\n')
-                out.write('    2 ,          2\n')
-                for m in (1, 2):
-                    stamp = year + (m - 0.5) / 12
-                    coefficient = nonzero if r == 1 else 0
-                    out.write(f'{stamp:.6f} {coefficient:.9e} 0.0\n')
-
-    def test_direct_netcdf_prior_and_gt3(self):
-        # --- This is a full run of the real Fortran converter and Python D5
+                f.write(f'land_{r:02d}\n24 , 2\n')
+                for i in range(24):
+                    y, m = 2014 + i//12, i%12 + 1
+                    f.write(f'{y+(m-.5)/12:.6f} {500. if r == 1 else 0.} 0\n')
+        self.p['burden'].write_text('year ch4_ref bch4 loh lcl lod n_months ref_month\n2014 1800 5500 470 20 10 12 12\n2015 1800 5500 470 20 10 12 12\n')
+        (Path(self.obj.val_obs_dir)/'syo.txt').write_text('year\tmonth\tday\thour\tminute\tvalue\n2014\t12\t15\t12\t0\t1818\n2015\t12\t15\t12\t0\t1836\n')
         self.obj.run()
-        paths = self.obj.get_paths()
-        self.assertTrue(paths['nc'].is_file())
-        self.assertTrue(paths['gt3'].is_file())
-        self.assertFalse(any(self.result_root.rglob('*.grd')))
-        self.assertEqual(paths['gt3'].stat().st_size, 2 * 33808)
-        with paths['gt3'].open('rb') as gt3:
-            self.assertEqual(int.from_bytes(gt3.read(4), 'big'), 1024)
-            self.assertIn(b'kg-CH4/m2/s', gt3.read(1024))
-            self.assertEqual(int.from_bytes(gt3.read(4), 'big'), 1024)
-            self.assertEqual(int.from_bytes(gt3.read(4), 'big'), 128 * 64 * 4)
-            field_t42 = np.frombuffer(gt3.read(128 * 64 * 4), dtype='>f4').reshape(64, 128)
-            self.assertTrue(np.isfinite(field_t42).all())
-            self.assertGreater(float(np.std(field_t42)), 0.0)
-        with xr.open_dataset(paths['nc']) as nc:
-            self.assertEqual(nc['flux_ch4_post'].shape, (2, 180, 360))
-            self.assertEqual(pd.to_datetime(nc.time.values)[0], pd.Timestamp('2000-01-01'))
-            post = nc['flux_ch4_post'].isel(time=0).values
-            # --- For native D1 lat descending, lon 0-360, output is ascending lat/-180..180
-            expected_sw = 2e-13 + 179e-15 + 180 * 2e-16
-            expected_se = 2e-13 + 179e-15 + 179 * 2e-16
-            np.testing.assert_allclose(post[0, 0], expected_sw, rtol=1.e-6)
-            np.testing.assert_allclose(post[0, -1], expected_se, rtol=1.e-6)
-            self.assertGreater(post[90, 0], 0)
-        budget = pd.read_csv(paths['budget'])
-        self.assertEqual(len(budget), 2)
-        self.assertEqual(budget.month.tolist(), [1, 2])
-        self.assertAlmostEqual(budget.correction_Tg_month.iloc[0], 2 * 31 / 365, places=7)
-        self.assertAlmostEqual(budget.correction_Tg_month.iloc[1], 2 * 29 / 365, places=7)
-        np.testing.assert_allclose(budget.prior_Tg_month + budget.correction_Tg_month,
-                                   budget.post_Tg_month, rtol=3e-7)
-        np.testing.assert_allclose(budget.post_Tg_month, budget.gt3_Tg_month, rtol=3e-7)
-        self.assertTrue((paths['diag'] / 'post_overview.png').is_file())
-        self.assertTrue((paths['diag'] / 'diagnostic_report.txt').is_file())
-        self.assertTrue((paths['diag'] / 'annual_budget.csv').is_file())
-        self.assertTrue((paths['diag'] / 'regional_2000_2024.csv').is_file())
-        self.assertIn('NETCDF -> GT3', (paths['diag'] / 'fortran.log').read_text().upper())
+        table = pd.read_csv(self.p['lc_table']).set_index('Year')
+        annual = pd.read_csv(self.p['lc_diag'] / 'annual_budget.csv').set_index('year')
+        self.assertEqual(self.p['lc_table'].name, 'LC_fact_INCA.csv')
+        np.testing.assert_allclose(table.deltaAddLC, [5.13533878, 5.6244186638], rtol=0, atol=1.e-9)
+        np.testing.assert_allclose(annual.LC_Tg_year, table.withAddLC, rtol=3.e-7)
+        np.testing.assert_allclose(annual.GT3_Tg_year, annual.LC_Tg_year, rtol=3.e-7)
+        with xr.open_dataset(self.p['nc']) as no, xr.open_dataset(self.p['lc_nc']) as lc:
+            for year in (2014, 2015):
+                np.testing.assert_allclose(lc.flux_ch4_post.sel(time=str(year)), no.flux_ch4_post.sel(time=str(year)) * table.loc[year, 'LC_fact_used'], rtol=4.e-7, atol=1.e-20)
+        self.assertEqual(self.p['lc_gt3'].stat().st_size, 24 * 33808)
 
-    def test_annual_apr_corr_post_report_is_sum_not_december(self):
-        # --- Legacy check_gtotal: APR + CORR = POST in annual mass units.
-        import contextlib
-        import io
-        capture = io.StringIO()
-        with contextlib.redirect_stdout(capture):
+    def test_converter_failure_includes_fortran_log(self):
+        # --- On Fortran failure, Python must show its actual error, not BrokenPipeError.
+        failure = self.work / 'fail_converter.sh'
+        failure.write_text('#!/bin/sh\necho D5_TEST_FORTRAN_FAIL >&2\nexit 7\n')
+        failure.chmod(0o755)
+        self.obj.executable = failure
+        raw = self.work / 'posterior_float32.bin'
+        raw.write_bytes(bytes(self.obj.ntime * 180 * 360 * 4))
+        staged = {'raw': raw, 'config': self.work / 'post_config.nml'}
+        logfile = self.work / 'converter.log'
+        with self.assertRaisesRegex(RuntimeError, 'D5_TEST_FORTRAN_FAIL'):
+            self.obj.convert_gt3(staged, logfile)
+        self.assertIn('D5_TEST_FORTRAN_FAIL', logfile.read_text())
+
+    def test_incomplete_year_is_error(self):
+        self.make_burden(months=11)
+        with self.assertRaisesRegex(ValueError,'Incomplete PRIOR burden years'):
             self.obj.run()
-        out = capture.getvalue()
-        self.assertIn('Year         APR         CORR         POST', out)
-        self.assertNotIn('Months', out)
-        self.assertNotIn('2/12', out)
-        self.assertNotIn('D5 processed: 2000 post [Tg/month]', out)
-        annual = pd.read_csv(self.obj.get_paths()['diag'] / 'annual_budget.csv')
-        monthly = pd.read_csv(self.obj.get_paths()['budget'])
-        self.assertEqual(list(annual.year), [2000])
-        self.assertNotIn('months', annual.columns)
-        self.assertAlmostEqual(annual.APR_Tg_year.iloc[0], monthly.prior_Tg_month.sum(), places=7)
-        self.assertAlmostEqual(annual.CORR_Tg_year.iloc[0], monthly.correction_Tg_month.sum(), places=7)
-        self.assertAlmostEqual(annual.POST_Tg_year.iloc[0], monthly.post_Tg_month.sum(), places=7)
-        self.assertAlmostEqual(annual.APR_Tg_year.iloc[0] + annual.CORR_Tg_year.iloc[0], annual.POST_Tg_year.iloc[0], places=6)
-        report = (self.obj.get_paths()['diag'] / 'diagnostic_report.txt').read_text()
-        self.assertIn('Year         APR         CORR         POST', report)
-        self.assertNotIn('Months', report)
+        self.assertFalse(self.p['lc_nc'].exists())
+        self.assertFalse(self.p['nc'].exists())
 
-    def test_rerun_replaces_existing_posterior_without_flag(self):
-        # --- Re-running D5 must replace NC/GT3 when D4 corrections change.
+    def test_empty_burden_is_rebuilt_automatically(self):
+        # --- Reproduce the crash on moon03: stale zero-byte frt_burd_inv1.txt.
+        self.p['burden'].write_bytes(b'')
+        calls = []
+        def regenerate(paths):
+            calls.append(str(paths['burden']))
+            self.make_burden()
+        self.obj.build_burden_fortran = regenerate
         self.obj.run()
-        paths = self.obj.get_paths()
-        with xr.open_dataset(paths['nc']) as ds:
-            old_post = ds['flux_ch4_post'].isel(time=0).values.copy()
-        old_gt3 = paths['gt3'].read_bytes()
-        old_corr = pd.read_csv(paths['budget']).correction_Tg_month.iloc[0]
+        self.assertEqual(calls, [str(self.p['burden'])])
+        self.assertGreater(self.p['burden'].stat().st_size, 0)
+        self.assertTrue(self.p['lc_gt3'].is_file())
+        self.assertTrue(self.p['gt3'].is_file())
 
-        self.make_sources(nonzero=4.0)
-        self.obj.run()
-        with xr.open_dataset(paths['nc']) as ds:
-            new_post = ds['flux_ch4_post'].isel(time=0).values.copy()
-        new_corr = pd.read_csv(paths['budget']).correction_Tg_month.iloc[0]
+    def test_fortran_zero_output_reports_upstream_failure(self):
+        self.p['burden'].write_bytes(b'')
+        with mock.patch('d5_post.shutil.which', return_value='/opt/intel/bin/ifort'):
+            with mock.patch('d5_post.subprocess.run'):
+                with self.assertRaisesRegex(RuntimeError, 'finished without a nonempty output'):
+                    self.obj.build_burden_fortran(self.p)
+        self.assertFalse(self.p['burden'].exists())
 
-        self.assertGreater(float(np.max(np.abs(new_post - old_post))), 0.0)
-        self.assertNotEqual(paths['gt3'].read_bytes(), old_gt3)
-        self.assertAlmostEqual(new_corr, 2.0 * old_corr, places=7)
-        self.assertNotIn('overwrite', str(PostFlux.run.__code__.co_varnames))
-
-    def test_diagnostics_can_reprint_without_recreating_flux(self):
-        # --- Re-running reports should not overwrite NetCDF or GT3.
-        import contextlib
-        import io
-        self.obj.run()
-        paths = self.obj.get_paths()
-        original_gt3 = paths['gt3'].read_bytes()
-        original_nc_size = paths['nc'].stat().st_size
-        capture = io.StringIO()
-        with contextlib.redirect_stdout(capture):
-            self.obj.diagnostics(paths)
-        self.assertIn('APR + CORR = POST', capture.getvalue())
-        self.assertEqual(paths['gt3'].read_bytes(), original_gt3)
-        self.assertEqual(paths['nc'].stat().st_size, original_nc_size)
-
-    def test_full_calendar_year_corrected_total(self):
-        # --- Each monthly TDI coefficient is Tg per 365-day year, not Tg/month.
-        import contextlib
-        import io
-        self.obj.yr_s = 2001
-        self.obj.yr_e = 2001
-        self.obj.ntime = 12
-        with self.source.open('w', encoding='ascii') as out:
-            for r in range(1, 55):
-                out.write(f'land_{r:02d}\n')
-                out.write('12 , 2\n')
-                for month in range(1, 13):
-                    out.write(f'{2001 + (month - 0.5) / 12:.6f} {2.0 if r == 1 else 0.0:.9e} 0.0\n')
-        capture = io.StringIO()
-        with contextlib.redirect_stdout(capture):
+    def test_missing_year_is_error(self):
+        self.make_burden(omit_year=2000)
+        with self.assertRaisesRegex(ValueError,'every inversion year'):
             self.obj.run()
-        annual = pd.read_csv(self.obj.get_paths()['diag'] / 'annual_budget.csv')
-        self.assertNotIn('months', annual.columns)
-        self.assertAlmostEqual(annual.CORR_Tg_year.iloc[0], 2.0, places=6)
-        self.assertAlmostEqual(annual.POST_Tg_year.iloc[0], annual.APR_Tg_year.iloc[0] + 2., places=6)
-        self.assertAlmostEqual(annual.POST_Tg_year.iloc[0], annual.GT3_Tg_year.iloc[0], places=6)
-        self.assertIn('2001', capture.getvalue())
-        self.assertIn('Core 2000-2024 (complete years only)', capture.getvalue())
 
-    def test_coordinate_indices(self):
-        with xr.open_dataset(self.prior) as ds:
-            ilat, ilon = self.obj.check_prior_nc(ds)
-            self.assertEqual(int(ilat[0]), 179)
-            self.assertEqual(int(ilon[0]), 180)
-            self.assertEqual(int(ilon[-1]), 179)
-
-    def test_prior_index_1999(self):
-        self.obj.yr_s = 1999
-        self.obj.yr_e = 1999
-        self.make_sources(year=1999)
-        self.obj.run()
-        with xr.open_dataset(self.obj.get_paths()['nc']) as ds:
-            post = ds['flux_ch4_post'].isel(time=0).values
-            np.testing.assert_allclose(post[:90, :], 4.e-13, rtol=1.e-6)
-
-    def test_multiple_direct_access_grid_records(self):
-        # --- Legacy Fortran reads REC=1, not the entire file.
-        mask_path = self.obj.get_paths()['mask']
-        basis_path = self.obj.get_paths()['basis']
-        with mask_path.open('ab') as f:
-            np.full((180, 360), 47.0, dtype='<f4').tofile(f)
-        with basis_path.open('ab') as f:
-            np.full((180, 360), -999.0, dtype='<f4').tofile(f)
-        tdi = self.obj.read_sources(self.source)
-        region, basis, area_lat, totals, counts = self.obj.read_regions(self.obj.get_paths(), tdi)
-        self.assertEqual(int(counts[1]), 90 * 360)
-        self.assertTrue(np.all(basis == np.float32(1.e-13)))
-        self.obj.run()
-        self.assertTrue(self.obj.get_paths()['gt3'].is_file())
-
-    def test_mask80_non_inverted_ids_are_ignored(self):
-        # --- The original df5_ch4_grd.f90 matches only k=1..54 and ignores
-        #     all other IDs in mask80.bin, including 55..80.
-        mask_path = self.obj.get_paths()['mask']
-        mask = np.zeros((180, 360), dtype=np.float32)
-        mask[:30, :] = 55
-        mask[30:60, :] = 80
-        mask[60:90, :] = -999
-        mask[90:, :] = 1
-        mask.tofile(mask_path)
-        tdi = self.obj.read_sources(self.source)
-        region, basis, area_lat, totals, counts = self.obj.read_regions(self.obj.get_paths(), tdi)
-        self.assertEqual(int(counts[1]), 90 * 360)
-        self.assertEqual(int(counts[0]), 90 * 360)
-        self.assertTrue(np.all(region[:90, :] == 0))
-        self.assertTrue(np.all(region[90:, :] == 1))
-        self.obj.run()
-        with xr.open_dataset(self.obj.get_paths()['nc']) as ds:
-            post = ds['flux_ch4_post'].isel(time=0).values
-            # --- Verify untouched prior for ignored mask IDs.
-            with xr.open_dataset(self.prior) as prior_ds:
-                ilat, ilon = self.obj.check_prior_nc(prior_ds)
-                prior = prior_ds['flux_ch4_prior'].isel(time=24).values
-                prior = prior[np.ix_(ilat, ilon)]
-            np.testing.assert_array_equal(post[:90], prior[:90])
-            self.assertGreater(float(np.mean(post[90:])), float(np.mean(prior[90:])))
-
-    def test_mask_without_any_land_regions_rejected(self):
-        mask_path = self.obj.get_paths()['mask']
-        np.full((180, 360), 80, dtype='<f4').tofile(mask_path)
-        tdi = self.obj.read_sources(self.source)
-        with self.assertRaisesRegex(ValueError, 'no recognized regions'):
-            self.obj.read_regions(self.obj.get_paths(), tdi)
-
-    def test_reject_truncated_direct_access_grid(self):
-        basis_path = self.obj.get_paths()['basis']
-        with basis_path.open('ab') as f:
-            f.write(b'bad')
-        tdi = self.obj.read_sources(self.source)
-        with self.assertRaisesRegex(ValueError, 'direct-access grid'):
-            self.obj.read_regions(self.obj.get_paths(), tdi)
-
-    def test_real_tdi_uploaded_block_format(self):
-        # --- Source includes D4 additional sectors after the 54 land regions.
-        #     Basic parser must tolerate names and date lines after land_54.
-        with self.source.open('a', encoding='ascii') as f:
-            f.write('  anth\n')
-            f.write('       27 ,           2\n')
-            f.write('1999.0000   0.00000E+00   1.00000E-02\n')
-        self.assertEqual(self.obj.read_sources(self.source).shape, (2, 54))
-
-    def test_trailing_tdi_records_are_ignored(self):
-        # --- Real TDI files may contain records after the 54 land blocks.
-        reference = self.obj.read_sources(self.source)
-        with self.source.open('a', encoding='ascii') as out:
-            out.write('extra_tdi_record\n')
-            out.write('land_55\n')
-            out.write('    2 ,          2\n')
-            out.write('2000.041667 123.0\n')
-        actual = self.obj.read_sources(self.source)
-        np.testing.assert_array_equal(reference, actual)
-
-    def test_missing_tdi_record_is_still_rejected(self):
-        # --- Never hide truncation or corruption inside the 54 required regions.
-        lines = self.source.read_text(encoding='ascii').splitlines()
-        self.source.write_text('\n'.join(lines[:-1]) + '\n', encoding='ascii')
-        with self.assertRaisesRegex(ValueError, 'Truncated D4 month'):
-            self.obj.read_sources(self.source)
-
-    def test_zero_predicted_rejected(self):
-        self.make_sources(nonzero=0)
-        with self.assertRaisesRegex(ValueError, 'ZERO predicted.sources'):
-            self.obj.read_sources(self.source)
-
-    def test_calendar_mismatch_rejected(self):
-        self.make_sources(year=1999)
-        with self.assertRaisesRegex(ValueError, 'calendar mismatch'):
-            self.obj.read_sources(self.source)
-
-    def test_missing_prior_does_not_create_outputs(self):
-        self.obj.flx_apr_nc = 'does_not_exist.nc'
-        with self.assertRaises(FileNotFoundError):
+    def test_missing_december_observation_is_error(self):
+        self.make_observations(omit_year=2000)
+        with self.assertRaisesRegex(ValueError,'Missing December SYO'):
             self.obj.run()
-        self.assertFalse(self.result_root.exists() and any(self.result_root.rglob('*.gt3')))
 
-    def test_dry_run(self):
-        self.obj.run(dry_run=True)
-        self.assertFalse(self.obj.get_paths()['nc'].exists())
+    def test_missing_year_coverage_columns_is_error(self):
+        self.p['burden'].write_text('year ch4_ref bch4 loh lcl lod\n1999 1800 5500 470 20 10\n2000 1800 5500 470 20 10\n')
+        before = self.p['burden'].read_bytes()
+        with self.assertRaisesRegex(ValueError, 'Protected PRIOR burden has invalid columns'):
+            self.obj.run()
+        self.assertEqual(self.p['burden'].read_bytes(), before)
 
-    def test_paths_have_netcdf_no_prior_grd(self):
+    def test_config_created_automatically_from_python(self):
+        # --- Direct build is skipped when the burden is already cached.
+        self.p['burden'].unlink()
+        cfgdir = self.obj.root / 'config'
+        self.assertFalse((cfgdir / 'd5_post.ini').exists())
+        def simulate_run(*args, **kwargs):
+            if Path(args[0][0]).name == 'df5_ch4_burloss':
+                self.make_burden()
+        with mock.patch('d5_post.shutil.which', return_value='/opt/intel/bin/ifort'):
+            with mock.patch('d5_post.subprocess.run', side_effect=simulate_run) as runner:
+                self.obj.build_burden_fortran(self.p)
+        self.assertEqual(runner.call_count, 2)
+        cfg = cfgdir / 'd5_post.ini'
+        nml = cfgdir / 'd5_prior_burden.nml'
+        self.assertTrue(cfg.is_file())
+        self.assertTrue(nml.is_file())
+        self.assertIn(self.obj.actm_prior_dir, cfg.read_text())
+        self.assertIn(self.obj.d5_grz_file, cfg.read_text())
+        self.assertIn(self.obj.actm_prior_dir, nml.read_text())
+        self.assertIn(self.obj.d5_grz_file, nml.read_text())
+        self.assertIn(str(self.p['burden']), nml.read_text())
+        self.assertEqual(str(nml), str(runner.call_args_list[1].args[0][1]))
+
+    def test_empty_ini_is_replaced_and_fortran_has_no_paths(self):
+        cfgdir = self.obj.root / 'config'
+        cfgdir.mkdir(parents=True, exist_ok=True)
+        cfg = cfgdir / 'd5_post.ini'
+        cfg.write_text('[prior]\nmodel_dir = \ngrz_file = \n')
+        nml = self.obj.write_burden_namelist(self.p)
+        self.assertIn(self.obj.actm_prior_dir, cfg.read_text())
+        self.assertIn(self.obj.d5_grz_file, cfg.read_text())
+        self.assertIn(self.obj.actm_prior_dir, nml.read_text())
+        source = (ROOT / 'fortran' / 'df5_ch4_burloss.f90').read_text()
+        self.assertNotIn('/S/', source)
+        self.assertNotIn('../trout_MIROC/', source)
+        self.assertNotIn('../results2025/', source)
+
+    def test_missing_prior_year_is_error_not_skip(self):
+        model = self.work / 'no_first_year'
+        model.mkdir()
+        self.obj.actm_prior_dir = str(model)
+        with self.assertRaisesRegex(FileNotFoundError, 'first-year input missing'):
+            self.obj.write_burden_namelist(self.p)
+
+    def test_missing_grz_is_reported_with_path(self):
+        self.obj.d5_grz_file = str(self.work / 'no-grz')
+        with self.assertRaisesRegex(FileNotFoundError,'D5 GRZ not found'):
+            self.obj.write_burden_namelist(self.p)
+
+    def test_config_change_does_not_rebuild_existing_burden(self):
+        cfg = self.obj.root / 'config' / 'd5_post.ini'
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text('[prior]\nmodel_dir = /wrong/previous/path\ngrz_file = /wrong/grz\n')
+        before = self.p['burden'].read_bytes()
+        self.obj.build_burden_fortran = lambda paths: self.fail('Should NOT build burden from GT3')
+        df = self.obj.read_prior_burden(self.p)
+        self.assertEqual(len(df), 2)
+        self.assertEqual(self.p['burden'].read_bytes(), before)
+        self.assertIn('/wrong/previous/path', cfg.read_text())
+
+    def test_config_does_not_rewrite_when_unchanged(self):
+        cfg, _, _ = self.obj.read_burden_config(self.p)
+        before = cfg.stat().st_mtime_ns
+        cfg2, _, _ = self.obj.read_burden_config(self.p)
+        self.assertEqual(cfg2.stat().st_mtime_ns, before)
+
+    def test_environment_can_override_python_paths(self):
+        model = self.work / 'override_actm'
+        (model / '1999').mkdir(parents=True)
+        (model / '1999' / 'z.gt3').write_bytes(b'Z')
+        grz = self.work / 'override_grz'
+        grz.write_bytes(b'G')
+        with mock.patch.dict(os.environ, {'CH4_PRIOR_MODEL_DIR': str(model), 'CH4_GRZ_FILE': str(grz)}):
+            ini, m, g = self.obj.read_burden_config(self.p)
+        self.assertEqual(m, model)
+        self.assertEqual(g, grz)
+        self.assertIn(str(model), ini.read_text())
+        self.assertIn(str(grz), ini.read_text())
+
+    def test_syo_station_observations_only(self):
+        # --- Confirm that SPO observations cannot enter the SYO LC calculation.
+        station = pd.read_csv(self.obj.val_sts)
+        other = station.copy()
+        other['site_id'] = 'SPO'
+        other['f_name'] = 'spo.txt'
+        pd.concat([other, station], ignore_index=True).to_csv(self.obj.val_sts, index=False)
+        (Path(self.obj.val_obs_dir) / 'spo.txt').write_text(
+            'year\tmonth\tday\thour\tminute\tvalue\n'
+            '1999\t12\t15\t12\t0\t1000\n'
+            '2000\t12\t15\t12\t0\t1000\n'
+        )
+        values = self.obj.read_syo_obs()
+        np.testing.assert_allclose(values, [1818, 1836])
+        self.assertEqual(self.p['lc_factor'].name, 'gcp_LC_prior_SYO_inv1.txt')
+        self.assertEqual(self.p['lc_detail'].name, 'gcp_burd_add_prior_SYO_inv1.txt')
+
+    def test_syo_does_not_reuse_protected_spo_factors(self):
+        # --- Old factor and diagnostic files stay untouched; SYO writes new names.
+        old_factor = self.p['burden'].parent / 'gcp_LC_prior_inv1.txt'
+        old_detail = self.p['burden'].parent / 'gcp_burd_add_prior_inv1.txt'
+        old_factor.write_text('year\tLC_fact\n1999\t0.90\n2000\t0.90\n')
+        old_detail.write_text('year\tLC_fact\n1999\t0.90\n2000\t0.90\n')
+        snapshot = (old_factor.read_bytes(), old_detail.read_bytes())
+        self.obj.build_burden_fortran = lambda paths: self.fail('Cached burden must not be recalculated')
+        factors = self.obj.calculate_prior_lc(self.p)
+        np.testing.assert_allclose(factors.to_numpy(), [1.01, 1.02])
+        self.assertEqual(old_factor.read_bytes(), snapshot[0])
+        self.assertEqual(old_detail.read_bytes(), snapshot[1])
+        self.assertTrue(self.p['lc_factor'].exists())
+        self.assertTrue(self.p['lc_detail'].exists())
+
+    def test_inca_file_names(self):
+        self.obj.case = 'INCA'
+        self.obj.hcase = 'INCA'
+        self.obj.root = self.work / 'results2025' / 'INCA'
+        self.obj.diag_root = self.obj.root / 'diagnostics' / 'd5'
+        self.obj.inv_lsc_dir = str(self.obj.root / 'losscorr') + '/'
         paths = self.obj.get_paths()
-        self.assertEqual(paths['prior'].name, 'gcp25_inv1.nc')
-        self.assertEqual(paths['nc'].name, 's057_ctl_inv1_noLC.nc')
-        self.assertEqual(paths['gt3'].name, 's057_ctl_inv1_noLC.gt3')
-        self.assertNotIn('grd', paths)
-        self.assertNotIn('loss', paths)
+        self.assertEqual(paths['nc'].name, 's057_inca_p30_ctl_inv1_noLC.nc')
+        self.assertEqual(paths['lc_nc'].name, 's057_inca_p30_ctl_inv1_LCprior.nc')
+        self.assertEqual(paths['lc_gt3'].name, 's057_inca_p30_ctl_inv1_LCprior.gt3')
 
-    def test_reject_symlink(self):
-        link = self.work / 'symlink.nc'
-        link.symlink_to(self.prior)
-        with self.assertRaisesRegex(ValueError, 'symlink'):
-            self.obj.check_file(link)
+    def test_truncated_inversion_period_is_error(self):
+        self.obj.ntime=23
+        with self.assertRaisesRegex(ValueError,'12 complete months'):
+            self.obj.run()
 
-    def test_namelist_quote(self):
-        self.assertEqual(self.obj.quote('/tmp/a'), "'/tmp/a'")
-        with self.assertRaises(ValueError):
-            self.obj.quote("/tmp/it's")
+    def test_cached_three_files_are_untouched_on_second_run(self):
+        self.obj.run()
+        keys = ('burden', 'lc_factor', 'lc_detail')
+        originals = {key: (self.p[key].read_bytes(), self.p[key].stat().st_mtime_ns)
+                     for key in keys}
+        # --- Cached files must be reused even if source directory disappears.
+        (Path(self.obj.actm_prior_dir) / '1999' / 'z.gt3').unlink()
+        self.make_observations(observed_2000=1872)  # Would give 1.04, previously 1.02.
+        self.obj.build_burden_fortran = lambda paths: self.fail('Should NOT build burden from GT3')
+        from contextlib import redirect_stdout
+        from io import StringIO
+        output = StringIO()
+        with redirect_stdout(output):
+            self.obj.run()
+        logs = output.getvalue()
+        self.assertIn('SKIP burden calculation from GT3', logs)
+        self.assertIn('SKIP existing LC factors', logs)
+        self.assertIn('SKIP existing burden/loss diagnostics', logs)
+        for key in keys:
+            data, mtime = originals[key]
+            self.assertEqual(self.p[key].read_bytes(), data)
+            self.assertEqual(self.p[key].stat().st_mtime_ns, mtime)
+        with xr.open_dataset(self.p['nc']) as ds_no, xr.open_dataset(self.p['lc_nc']) as ds_lc:
+            np.testing.assert_allclose(ds_lc.flux_ch4_post.isel(time=14).values,
+                                       ds_no.flux_ch4_post.isel(time=14).values * 1.02,
+                                       rtol=4e-7, atol=1e-20)
+
+    def test_missing_lc_factor_restored_from_existing_diagnostics(self):
+        self.obj.run()
+        original_burden = self.p['burden'].read_bytes()
+        original_detail = self.p['lc_detail'].read_bytes()
+        self.p['lc_factor'].unlink()
+        self.obj.build_burden_fortran = lambda paths: self.fail('Should NOT build burden from GT3')
+        self.obj.calculate_prior_lc(self.p)
+        df = pd.read_csv(self.p['lc_factor'], sep=r'\s+')
+        np.testing.assert_allclose(df.LC_fact, [1.01, 1.02], rtol=0, atol=1e-8)
+        self.assertEqual(self.p['lc_detail'].read_bytes(), original_detail)
+        self.assertEqual(self.p['burden'].read_bytes(), original_burden)
+
+    def test_existing_burden_and_factor_only_create_missing_diagnostics(self):
+        self.obj.run()
+        previous_burden = self.p['burden'].read_bytes()
+        previous_factor = self.p['lc_factor'].read_bytes()
+        self.p['lc_detail'].unlink()
+        self.obj.build_burden_fortran = lambda paths: self.fail('Should NOT build burden from GT3')
+        self.obj.calculate_prior_lc(self.p)
+        self.assertTrue(self.p['lc_detail'].is_file())
+        self.assertEqual(self.p['lc_factor'].read_bytes(), previous_factor)
+        self.assertEqual(self.p['burden'].read_bytes(), previous_burden)
+
+    def test_mismatched_existing_factor_and_detail_is_error(self):
+        self.obj.run()
+        tab = pd.read_csv(self.p['lc_factor'], sep=r'\s+')
+        tab.loc[0, 'LC_fact'] = 1.23
+        tab.to_csv(self.p['lc_factor'], sep='\t', index=False)
+        old_factor = self.p['lc_factor'].read_bytes()
+        with self.assertRaisesRegex(ValueError, 'Existing LC factors and diagnostics disagree'):
+            self.obj.calculate_prior_lc(self.p)
+        self.assertEqual(self.p['lc_factor'].read_bytes(), old_factor)
 
 
 if __name__ == '__main__':

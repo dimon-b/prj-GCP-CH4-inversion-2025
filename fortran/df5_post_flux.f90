@@ -1,7 +1,8 @@
 ! ============================================================
 ! === D5: posterior NetCDF -> GT3 conservative conversion
 !     Python streams monthly posterior 360x180 float32 fields
-!     to Fortran stdin. No intermediate prior/post GRD is written.
+!     via a temporary float32 file passed in post_config namelist.
+!     No intermediate prior/post GRD is written.
 !     Output GT3: 128x64 Gaussian, kg CH4 m-2 s-1.
 ! ============================================================
 module d5_post_mod
@@ -12,9 +13,9 @@ module d5_post_mod
   integer, parameter :: nlon=360, nlat=180, imax=128, jmax=64
   real(dp), parameter :: pi=3.1415926535897932384626433832795_dp
   real(dp), parameter :: radius=6371000.0_dp, tgscale=1.0e-9_dp
-  character(len=1024) :: out_gt3='', budget_file=''
+  character(len=1024) :: out_gt3='', budget_file='', input_flux=''
   integer :: initial_year=1999, nmonths=324
-  namelist /post_config/ out_gt3, budget_file, initial_year, nmonths
+  namelist /post_config/ out_gt3, budget_file, input_flux, initial_year, nmonths
   real(dp) :: area_in(nlat), area_t42(jmax), latweight(jmax), sinedge(jmax+1)
   real(dp) :: wlon(imax,nlon), wlat(jmax,nlat), gaussian_lon(imax), gaussian_lat(jmax)
   real(dp) :: temp(imax,nlat), mapped(imax,jmax)
@@ -49,7 +50,7 @@ contains
     read(u,nml=post_config,iostat=ios)
     call io_check(ios,'Read post_config')
     close(u)
-    if(len_trim(out_gt3)==0.or.len_trim(budget_file)==0) call die('Missing output path')
+    if(len_trim(out_gt3)==0.or.len_trim(budget_file)==0.or.len_trim(input_flux)==0) call die('Missing post_config input/output path')
     if(nmonths<1.or.nmonths>348.or.initial_year<1900) call die('Invalid period')
   end subroutine
 
@@ -172,9 +173,9 @@ contains
       area_in(j)=longitude_area*(sin((-90.0_dp+real(j,dp))*pi/180.0_dp)- &
                      sin((-90.0_dp+real(j-1,dp))*pi/180.0_dp))
     end do
-    open(newunit=u_in,file='/dev/stdin',form='unformatted',access='stream', &
+    open(newunit=u_in,file=trim(input_flux),form='unformatted',access='stream', &
          status='old',action='read',iostat=ios)
-    call io_check(ios,'Open stdin float32 stream')
+    call io_check(ios,'Open monthly float32 input file')
     open(newunit=u_gt3,file=trim(out_gt3),form='unformatted',convert='big_endian', &
          status='new',action='write',iostat=ios)
     call io_check(ios,'Open GT3 output')
@@ -222,5 +223,5 @@ program df5_post_flux
   implicit none
   call read_settings()
   call process_flux()
-  print '(a)', 'D5 NETCDF -> GT3 (NO LOSS CORRECTION): PASS'
+  print '(a)', 'D5 FLOAT32 -> GT3: PASS'
 end program
